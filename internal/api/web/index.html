@@ -1,0 +1,379 @@
+<!doctype html>
+<!--
+  Client dashboard.
+
+  Deliberately dependency-free: no CDN, no build step, no npm. The whole
+  page is embedded into the Go binary, so the container ships one artifact
+  and the dashboard works in an air-gapped environment. Charts are drawn
+  on a <canvas> by hand — enough for trend lines without pulling in a
+  charting library.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Global Rate Limiter — Usage Dashboard</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#161b22; --line:#26303d; --fg:#e6edf3; --dim:#8b949e;
+    --ok:#3fb950; --warn:#d29922; --bad:#f85149; --accent:#58a6ff;
+    --radius:10px;
+  }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; background:var(--bg); color:var(--fg);
+    font:14px/1.5 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  header {
+    display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+    padding:16px 24px; border-bottom:1px solid var(--line); background:var(--panel);
+  }
+  header h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.2px; }
+  header .sub { color:var(--dim); font-size:12px; }
+  main { padding:24px; max-width:1400px; margin:0 auto; }
+
+  .filters {
+    display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;
+    background:var(--panel); border:1px solid var(--line);
+    border-radius:var(--radius); padding:16px; margin-bottom:20px;
+  }
+  .field { display:flex; flex-direction:column; gap:4px; }
+  .field label { font-size:11px; text-transform:uppercase; letter-spacing:.6px; color:var(--dim); }
+  input, select, button {
+    background:#0d1117; color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:7px 10px; font-size:13px; font-family:inherit;
+  }
+  button { cursor:pointer; border-color:var(--accent); color:var(--accent); font-weight:600; }
+  button:hover { background:#1f2937; }
+  label.check { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--fg); text-transform:none; letter-spacing:0; }
+
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:20px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:14px 16px; }
+  .tile .k { font-size:11px; text-transform:uppercase; letter-spacing:.6px; color:var(--dim); }
+  .tile .v { font-size:24px; font-weight:600; margin-top:4px; font-variant-numeric:tabular-nums; }
+
+  .panel {
+    background:var(--panel); border:1px solid var(--line);
+    border-radius:var(--radius); padding:16px; margin-bottom:20px;
+  }
+  .panel h2 { font-size:13px; margin:0 0 12px; font-weight:600; color:var(--dim);
+              text-transform:uppercase; letter-spacing:.6px; }
+  canvas { width:100%; height:260px; display:block; }
+
+  .legend { display:flex; gap:16px; font-size:12px; color:var(--dim); margin-top:8px; flex-wrap:wrap; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; }
+
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; font-size:11px; text-transform:uppercase; letter-spacing:.5px; }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+
+  .bar { height:6px; background:#21262d; border-radius:3px; overflow:hidden; margin-top:6px; }
+  .bar > span { display:block; height:100%; background:var(--accent); }
+
+  .live { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
+  .live .card { border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .live .card .r { font-weight:600; margin-bottom:2px; }
+  .live .card .u { color:var(--dim); font-size:12px; }
+
+  .status { font-size:12px; color:var(--dim); margin-left:auto; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+  .err { color:var(--bad); font-size:13px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Global Rate Limiter</h1>
+  <span class="sub">real-time usage &amp; quota analytics</span>
+  <span class="status" id="health"><span class="dot" style="background:var(--dim)"></span>connecting…</span>
+</header>
+
+<main>
+  <!-- Filters map 1:1 onto the analytics query params. -->
+  <div class="filters">
+    <div class="field">
+      <label for="apiKey">API key</label>
+      <input id="apiKey" value="key-client-b" size="16">
+    </div>
+    <div class="field">
+      <label for="resource">Resource</label>
+      <select id="resource"><option value="">All resources</option></select>
+    </div>
+    <div class="field">
+      <label for="days">Range</label>
+      <select id="days">
+        <option value="1">Last 24 hours</option>
+        <option value="10">Last 10 days</option>
+        <option value="15">Last 15 days</option>
+        <option value="30" selected>Last 30 days</option>
+        <option value="90">Last 90 days</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="bucket">Granularity</label>
+      <select id="bucket">
+        <option value="">Auto</option>
+        <option value="minute">Per minute</option>
+        <option value="hour">Per hour</option>
+        <option value="day">Per day</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="minLat">Min avg latency (ms)</label>
+      <input id="minLat" type="number" min="0" step="10" value="0" size="6">
+    </div>
+    <div class="field">
+      <label>&nbsp;</label>
+      <label class="check"><input type="checkbox" id="degraded"> Degraded only</label>
+    </div>
+    <div class="field">
+      <label>&nbsp;</label>
+      <button id="refresh">Apply</button>
+    </div>
+  </div>
+
+  <div id="error" class="err"></div>
+
+  <div class="tiles" id="tiles"></div>
+
+  <div class="panel">
+    <h2>Live quota consumption (current window, straight from Redis)</h2>
+    <div class="live" id="live"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Request volume trend</h2>
+    <canvas id="volume"></canvas>
+    <div class="legend">
+      <span><i style="background:var(--ok)"></i>Allowed</span>
+      <span><i style="background:var(--bad)"></i>Rate limited (429)</span>
+      <span><i style="background:var(--warn)"></i>Served in degraded mode</span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Third-party response time</h2>
+    <canvas id="latency"></canvas>
+    <div class="legend">
+      <span><i style="background:var(--accent)"></i>Average (ms)</span>
+      <span><i style="background:var(--warn)"></i>Peak (ms)</span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Breakdown by resource</h2>
+    <table id="byResource">
+      <thead><tr><th>Resource</th><th class="num">Allowed</th><th class="num">Denied</th>
+                 <th class="num">Reject rate</th><th class="num">Avg latency</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+// --- tiny helpers -----------------------------------------------------
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString();
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+function params() {
+  const p = new URLSearchParams();
+  p.set('days', $('days').value);
+  if ($('resource').value) p.set('resource', $('resource').value);
+  if ($('bucket').value)   p.set('bucket', $('bucket').value);
+  if (+$('minLat').value > 0) p.set('min_avg_latency_ms', $('minLat').value);
+  if ($('degraded').checked)  p.set('only_degraded', 'true');
+  return p.toString();
+}
+
+async function api(path, extra = '') {
+  const res = await fetch(path + (extra ? '?' + extra : ''), {
+    headers: { 'X-API-Key': $('apiKey').value }
+  });
+  if (!res.ok) throw new Error((await res.json()).error || res.statusText);
+  return res.json();
+}
+
+// --- chart ------------------------------------------------------------
+// A minimal stacked-bar / line renderer. Handles DPI scaling so the
+// canvas stays crisp on retina displays.
+function draw(canvas, points, series, opts = {}) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const pad = { l: 52, r: 12, t: 12, b: 28 };
+  const plotW = w - pad.l - pad.r, plotH = h - pad.t - pad.b;
+
+  if (!points.length) {
+    ctx.fillStyle = css('--dim'); ctx.font = '13px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('No data for this filter yet — send some traffic through /v1/check', w / 2, h / 2);
+    return;
+  }
+
+  // Max across every visible series, with a floor so a flat zero line
+  // still renders sensibly.
+  let max = 0;
+  for (const p of points) {
+    let stack = 0;
+    for (const s of series) {
+      const v = s.get(p) || 0;
+      stack = s.stacked ? stack + v : Math.max(stack, v);
+    }
+    max = Math.max(max, stack);
+  }
+  max = max || 1;
+
+  // Grid + y labels.
+  ctx.strokeStyle = css('--line'); ctx.fillStyle = css('--dim');
+  ctx.font = '11px sans-serif'; ctx.textAlign = 'right'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + plotH * (1 - i / 4);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    const label = max * i / 4;
+    ctx.fillText(label >= 1000 ? (label / 1000).toFixed(1) + 'k' : label.toFixed(opts.decimals || 0),
+                 pad.l - 8, y + 4);
+  }
+
+  const bw = Math.max(1, plotW / points.length);
+
+  for (const s of series) {
+    if (s.type === 'line') {
+      ctx.beginPath(); ctx.strokeStyle = s.color; ctx.lineWidth = 2;
+      points.forEach((p, i) => {
+        const x = pad.l + i * bw + bw / 2;
+        const y = pad.t + plotH * (1 - (s.get(p) || 0) / max);
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      });
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = s.color;
+      points.forEach((p, i) => {
+        const v = s.get(p) || 0;
+        if (!v) return;
+        const bh = plotH * v / max;
+        const base = s.baseline ? plotH * (s.baseline(p) || 0) / max : 0;
+        ctx.fillRect(pad.l + i * bw + 0.5, pad.t + plotH - base - bh,
+                     Math.max(1, bw - 1), bh);
+      });
+    }
+  }
+
+  // X labels: first, middle, last only — avoids unreadable overlap.
+  ctx.fillStyle = css('--dim'); ctx.textAlign = 'center';
+  [0, Math.floor(points.length / 2), points.length - 1].forEach(i => {
+    if (i < 0 || !points[i]) return;
+    const d = new Date(points[i].bucket);
+    const label = (+$('days').value <= 1)
+      ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    ctx.fillText(label, pad.l + i * bw + bw / 2, h - 8);
+  });
+}
+
+// --- data loading -----------------------------------------------------
+async function loadAll() {
+  $('error').textContent = '';
+  try {
+    const q = params();
+    const [summary, series, byResource, limits] = await Promise.all([
+      api('/v1/analytics/summary', q),
+      api('/v1/analytics/series', q),
+      api('/v1/analytics/resources', q),
+      api('/v1/limits')
+    ]);
+
+    // Tiles.
+    const total = summary.allowed + summary.denied;
+    $('tiles').innerHTML = `
+      <div class="tile"><div class="k">Approved</div><div class="v" style="color:var(--ok)">${fmt(summary.allowed)}</div></div>
+      <div class="tile"><div class="k">Rate limited</div><div class="v" style="color:var(--bad)">${fmt(summary.denied)}</div></div>
+      <div class="tile"><div class="k">Reject rate</div><div class="v">${(summary.reject_rate * 100).toFixed(2)}%</div>
+        <div class="bar"><span style="width:${Math.min(100, summary.reject_rate * 100)}%;background:var(--bad)"></span></div></div>
+      <div class="tile"><div class="k">Avg response</div><div class="v">${summary.avg_latency_ms.toFixed(1)}<span style="font-size:13px;color:var(--dim)"> ms</span></div></div>
+      <div class="tile"><div class="k">Peak response</div><div class="v">${summary.max_latency_ms.toFixed(0)}<span style="font-size:13px;color:var(--dim)"> ms</span></div></div>
+      <div class="tile"><div class="k">Degraded checks</div><div class="v" style="color:${summary.degraded ? 'var(--warn)' : 'inherit'}">${fmt(summary.degraded)}</div></div>
+      <div class="tile"><div class="k">Total checks</div><div class="v">${fmt(total)}</div></div>`;
+
+    // Charts.
+    draw($('volume'), series, [
+      { color: css('--ok'),   get: p => p.allowed, stacked: true },
+      { color: css('--bad'),  get: p => p.denied,  stacked: true, baseline: p => p.allowed },
+      { color: css('--warn'), get: p => p.degraded, type: 'line' }
+    ]);
+    draw($('latency'), series, [
+      { color: css('--warn'),   get: p => p.max_latency_ms, type: 'line' },
+      { color: css('--accent'), get: p => p.avg_latency_ms, type: 'line' }
+    ], { decimals: 0 });
+
+    // Resource table.
+    $('byResource').tBodies[0].innerHTML = byResource.length ? byResource.map(r => {
+      const t = r.allowed + r.denied;
+      return `<tr><td>${r.resource}</td>
+        <td class="num">${fmt(r.allowed)}</td>
+        <td class="num">${fmt(r.denied)}</td>
+        <td class="num">${t ? (r.denied / t * 100).toFixed(1) : '0.0'}%</td>
+        <td class="num">${r.avg_latency_ms.toFixed(1)} ms</td></tr>`;
+    }).join('') : '<tr><td colspan="5" style="color:var(--dim)">No traffic recorded yet.</td></tr>';
+
+    // Resource filter options, derived from the client's own rules.
+    const names = [...new Set(limits.map(l => l.resource).filter(r => r !== '*'))];
+    const sel = $('resource'), keep = sel.value;
+    sel.innerHTML = '<option value="">All resources</option>' +
+      names.map(n => `<option${n === keep ? ' selected' : ''}>${n}</option>`).join('');
+
+    await loadLive(limits);
+  } catch (e) {
+    $('error').textContent = 'Error: ' + e.message;
+  }
+}
+
+// Live panel reads Redis directly (cost-0 peek) so it reflects the true
+// cluster-wide consumption right now, not the up-to-a-minute-old rollup.
+async function loadLive(limits) {
+  const rs = limits.filter(l => l.resource !== '*').map(l => l.resource);
+  if (!rs.length) { $('live').innerHTML = '<span style="color:var(--dim)">No per-resource limits configured.</span>'; return; }
+
+  const cards = await Promise.all(rs.map(async r => {
+    try {
+      const u = await api('/v1/usage/live', 'resource=' + encodeURIComponent(r));
+      if (!u.available) return `<div class="card"><div class="r">${r}</div><div class="u" style="color:var(--warn)">Redis unavailable — running degraded</div></div>`;
+      const pctUsed = Math.min(100, u.used / u.limit * 100);
+      const color = pctUsed > 90 ? 'var(--bad)' : pctUsed > 70 ? 'var(--warn)' : 'var(--ok)';
+      return `<div class="card">
+        <div class="r">${r}</div>
+        <div class="u">${fmt(u.used)} / ${fmt(u.limit)} per ${u.window_seconds}s &middot; ${fmt(u.remaining)} left</div>
+        <div class="bar"><span style="width:${pctUsed}%;background:${color}"></span></div></div>`;
+    } catch { return ''; }
+  }));
+  $('live').innerHTML = cards.join('');
+}
+
+async function loadHealth() {
+  try {
+    const h = await fetch('/readyz').then(r => r.json());
+    const ok = h.redis_reachable;
+    $('health').innerHTML =
+      `<span class="dot" style="background:${ok ? 'var(--ok)' : 'var(--bad)'}"></span>` +
+      `${ok ? 'Redis healthy' : 'Redis down — degraded mode'} &middot; breaker ${h.breaker} &middot; ${h.instance}`;
+  } catch {
+    $('health').innerHTML = '<span class="dot" style="background:var(--bad)"></span>service unreachable';
+  }
+}
+
+$('refresh').addEventListener('click', loadAll);
+['days', 'bucket', 'resource'].forEach(id => $(id).addEventListener('change', loadAll));
+window.addEventListener('resize', () => loadAll());
+
+loadAll(); loadHealth();
+// Poll: the live panel and health indicator are the "real-time" part of
+// the requirement; the heavier analytics refresh less often.
+setInterval(loadHealth, 3000);
+setInterval(loadAll, 10000);
+</script>
+</body>
+</html>

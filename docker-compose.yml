@@ -1,0 +1,186 @@
+# =====================================================================
+# The whole system, one command:
+#
+#     docker compose up --build
+#
+# Brings up Postgres (config + analytics), Redis (shared counters), three
+# identical API instances, and an nginx load balancer in front of them.
+# Everything else (tests, load test) runs through profiles so it does not
+# start with the stack.
+# =====================================================================
+
+x-api-env: &api-env
+  DATABASE_URL: postgres://ratelimiter:ratelimiter@postgres:5432/ratelimiter?sslmode=disable
+  REDIS_ADDR: redis:6379
+  ADMIN_TOKEN: admin-secret
+
+  # Latency budget for the Redis call. Anything slower falls back to the
+  # local limiter rather than making the caller wait.
+  CHECK_TIMEOUT: 50ms
+
+  # Circuit breaker: open after 5 consecutive Redis failures, retry after 3s.
+  BREAKER_THRESHOLD: "5"
+  BREAKER_COOLDOWN: 3s
+
+  # Cluster size — the degraded local limiter divides each client's budget
+  # by this, so three instances cannot collectively overshoot the quota.
+  INSTANCE_COUNT: "3"
+  LOCAL_SHARE_FACTOR: "0.9"
+
+  RULES_REFRESH: 10s
+  ANALYTICS_BUFFER: "200000"
+  ANALYTICS_BATCH: "2000"
+  ANALYTICS_FLUSH: 1s
+  ROLLUP_INTERVAL: 20s
+
+x-api-base: &api-base
+  build:
+    context: .
+    target: runtime
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+    start_period: 10s
+
+services:
+
+  # --- shared state --------------------------------------------------
+
+  redis:
+    image: redis:7.2-alpine
+    # appendonly keeps counters across a restart. Note the system stays
+    # correct without it — losing counters means a client briefly gets a
+    # fresh budget, which the fail-safe design already tolerates.
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"        # exposed so integration tests can run on the host
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    volumes:
+      - redis-data:/data
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ratelimiter
+      POSTGRES_PASSWORD: ratelimiter
+      POSTGRES_DB: ratelimiter
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      # Files here run automatically on first boot of an empty data dir,
+      # which is how the schema and demo clients get created.
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ratelimiter -d ratelimiter"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # --- the cluster ---------------------------------------------------
+  # Three identical instances. They share nothing but Redis and Postgres;
+  # that is what makes the limit global and the service highly available.
+
+  api1:
+    <<: *api-base
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api1
+    ports:
+      - "8081:8080"        # direct access, for demonstrating per-instance behaviour
+
+  api2:
+    <<: *api-base
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api2
+    ports:
+      - "8082:8080"
+
+  api3:
+    <<: *api-base
+    environment:
+      <<: *api-env
+      INSTANCE_ID: api3
+    ports:
+      - "8083:8080"
+
+  # --- entry point ---------------------------------------------------
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      # Dashboard + API. Override if 8080 is taken on your machine:
+      #   GATEWAY_PORT=8090 docker compose up --build
+      - "${GATEWAY_PORT:-8080}:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api1: { condition: service_healthy }
+      api2: { condition: service_healthy }
+      api3: { condition: service_healthy }
+    restart: unless-stopped
+
+  # --- tooling (profiles: not started by `up`) -----------------------
+
+  # docker compose run --rm tests
+  tests:
+    build:
+      context: .
+      target: test
+    profiles: ["tools"]
+    environment:
+      # Presence of this variable enables the Redis integration tests,
+      # including the cross-instance race condition test.
+      REDIS_TEST_ADDR: redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["go", "test", "-race", "-count=1", "-v", "./..."]
+
+  # docker compose run --rm loadtest
+  loadtest:
+    build:
+      context: .
+      target: runtime
+    profiles: ["tools"]
+    entrypoint: ["/usr/local/bin/loadgen"]
+    command:
+      - "-url=http://nginx/v1/check"
+      - "-key=key-client-b"
+      - "-resource=loadtest"
+      - "-concurrency=50"
+      - "-duration=30s"
+      # Asserts the brief's requirement: the decision itself stays within
+      # a few milliseconds. The threshold is deliberately loose because
+      # this runs the load generator on the same machine as the entire
+      # cluster — on a laptop that saturates the CPU and inflates the
+      # tail. It is tight enough to catch a real regression (a database
+      # call sneaking onto the hot path shows up immediately).
+      # Unsaturated, the decision p99 is ~2ms; see README for the sweep.
+      - "-max-check-p99=25ms"
+      # End-to-end latency is reported but not asserted: under saturation
+      # it is dominated by client queueing and Docker Desktop's userspace
+      # networking, neither of which says anything about the limiter.
+    depends_on:
+      - nginx
+
+volumes:
+  redis-data:
+  pg-data:

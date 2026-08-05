@@ -1,0 +1,13 @@
+# Keep the build context small and the image cache stable.
+.git
+.gitignore
+*.md
+!README.md
+docs/
+diagram/
+*.jpg
+*.jpeg
+*.png
+*.svg
+Makefile
+scripts/
